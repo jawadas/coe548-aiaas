@@ -109,33 +109,71 @@ def test_chat_history_keeps_the_system_prompt_and_the_newest_turns() -> None:
     assert len(sent) < len(messages)
 
 
-async def test_health_is_offline_when_the_gateway_answers_503() -> None:
-    """With no GPU pod the gateway answers /health with a 503 and the unhealthy list."""
+def _gateway(handler):
     import httpx
 
     from app.gateway import GatewayClient
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = {
-            "healthy_endpoints": [],
-            "unhealthy_endpoints": [{"error": "404"}],
-            "healthy_count": 0,
-        }
-        return httpx.Response(503, json=body)
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return http, GatewayClient("http://gateway", "sk-master", "gpt-oss-20b", http)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        health = await GatewayClient("http://gateway", "sk-master", "gpt-oss-20b", http).health()
+
+def _model_info(*bases: str) -> dict:
+    return {
+        "data": [
+            {"model_name": "gpt-oss-20b", "litellm_params": {"api_base": base}} for base in bases
+        ]
+        + [{"model_name": "other-model", "litellm_params": {"api_base": "http://other/v1"}}]
+    }
+
+
+async def test_health_counts_live_gpu_replicas() -> None:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "gateway":
+            return httpx.Response(200, json=_model_info("http://pod-a/v1", "http://pod-b/v1"))
+        if request.url.host == "pod-a" and request.url.path == "/health":
+            return httpx.Response(200)
+        return httpx.Response(404)  # pod-b is down
+
+    http, client = _gateway(handler)
+    async with http:
+        health = await client.health()
+    assert health.state == "online"
+    assert (health.replicas_online, health.replicas_total) == (1, 2)
+
+
+async def test_health_is_offline_when_no_replica_answers() -> None:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "gateway":
+            return httpx.Response(200, json=_model_info("http://pod-a/v1"))
+        raise httpx.ConnectError("refused")
+
+    http, client = _gateway(handler)
+    async with http:
+        health = await client.health()
     assert health.state == "offline"
+    assert (health.replicas_online, health.replicas_total) == (0, 1)
 
 
 async def test_health_is_unknown_when_the_gateway_cannot_be_reached() -> None:
     import httpx
 
-    from app.gateway import GatewayClient
-
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused")
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        health = await GatewayClient("http://gateway", "sk-master", "gpt-oss-20b", http).health()
+    http, client = _gateway(handler)
+    async with http:
+        health = await client.health()
     assert health.state == "unknown"
+
+
+def test_no_registered_replica_counts_as_the_model_being_offline() -> None:
+    from app.gateway import classify_chat_error
+
+    message = "/chat/completions: Invalid model name passed in model=gpt-oss-20b."
+    assert classify_chat_error(400, "invalid_request_error", message) == "model_offline"
+    assert classify_chat_error(400, "invalid_request_error", "Missing messages") == "bad_request"

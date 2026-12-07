@@ -15,6 +15,7 @@ Error handling in one place: every failure surfaces as a ``GatewayError``
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import logging
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 CONNECT_TIMEOUT: Final = 3.0
 ADMIN_TIMEOUT: Final = 15.0
 HEALTH_TIMEOUT: Final = 8.0
+REPLICA_TIMEOUT: Final = 5.0
 READINESS_TIMEOUT: Final = 3.0
 STREAM_READ_TIMEOUT: Final = 300.0
 
@@ -64,6 +66,7 @@ CHAT_ERROR_MESSAGES: Final[dict[ChatErrorKind, str]] = {
 _BAD_REQUEST_STATUSES: Final = frozenset({400, 413, 422})
 _UPSTREAM_MARKERS: Final = ("hosted_vllm", "cannot connect to host")
 _COOLDOWN_MARKER: Final = "no deployments available"
+_NO_REPLICA_MARKER: Final = "invalid model name"
 _ALIAS_ALPHABET: Final = string.ascii_lowercase + string.digits
 
 
@@ -78,6 +81,7 @@ def classify_chat_error(
 
     * A 429 that says no deployment is available is the model being down
       (the gateway puts a dead upstream "in cooldown"), not the user's fault.
+    * A 400 "Invalid model name" means no GPU replica is registered: the GPU is off.
     * 401/403 are key problems; 400/413/422 are problems with the request,
       even when the text mentions the upstream.
     * Any other 429 is a genuine rate limit.
@@ -92,6 +96,8 @@ def classify_chat_error(
     text = (message or "").lower()
     if kind == "all_deployments_in_cooldown" or _COOLDOWN_MARKER in text:
         return "model_offline"
+    if status == 400 and _NO_REPLICA_MARKER in text:
+        return "model_offline"  # no GPU replica registered at all: the GPU is off
     if status in (401, 403):
         return "auth"
     if status in _BAD_REQUEST_STATUSES:
@@ -448,37 +454,24 @@ class RequestLog:
 
 @dataclass(frozen=True, slots=True)
 class ModelHealth:
-    """Whether the model answers.
+    """Whether the model answers, and on how many GPU replicas.
 
     ``detail`` explains a non-online state. It is for admins only: it can
-    contain the upstream's address. ``latency_ms`` is how long the gateway's
-    own test call took, when the model is online.
+    contain the upstream's address. ``latency_ms`` is how long the fastest
+    replica took to answer its health check. ``replicas_online`` of
+    ``replicas_total`` GPU replicas answered.
     """
 
     state: HealthState
     latency_ms: int | None
     checked_at: dt.datetime
     detail: str | None
+    replicas_online: int = 0
+    replicas_total: int = 0
 
     @property
     def is_online(self) -> bool:
         return self.state == "online"
-
-    @classmethod
-    def from_gateway(cls, data: Mapping[str, Any], latency_ms: int) -> Self:
-        """Build from the ``/health`` payload, which took ``latency_ms`` to arrive.
-
-        The model is online when at least one deployment answered the
-        gateway's test call: the gateway routes around the unhealthy ones.
-        """
-        unhealthy = [_as_dict(item) for item in data.get("unhealthy_endpoints") or []]
-        now = dt.datetime.now(dt.UTC)
-        if _as_int(data.get("healthy_count")) > 0:
-            detail = f"{len(unhealthy)} deployment(s) unhealthy" if unhealthy else None
-            return cls("online", latency_ms, now, detail)
-        reason = str(unhealthy[0].get("error") or "").strip() if unhealthy else ""
-        first_line = reason.splitlines()[0] if reason else "No healthy deployment"
-        return cls("offline", None, now, first_line[:MAX_HEALTH_DETAIL])
 
 
 def _days(start: dt.date, end: dt.date) -> Iterator[dt.date]:
@@ -918,28 +911,52 @@ class GatewayClient:
             return False
         return _as_dict(data).get("status") == "healthy"
 
-    async def health(self) -> ModelHealth:
-        """Ask the gateway to make a tiny real call to the model.
+    async def replica_bases(self) -> list[str]:
+        """The upstream address of every GPU replica serving the portal's model."""
+        data = _as_dict(await self.request("GET", "/model/info", timeout=HEALTH_TIMEOUT))
+        bases = []
+        for entry in data.get("data") or []:
+            entry = _as_dict(entry)
+            base = _as_dict(entry.get("litellm_params")).get("api_base")
+            if entry.get("model_name") == self.model and isinstance(base, str) and base:
+                bases.append(base.rstrip("/"))
+        return bases
 
-        ``online`` when at least one deployment answers; ``offline`` when none
-        does (the gateway then answers 503) or the check hangs (the gateway can
-        sit on a dead upstream for a minute, hence the short timeout);
-        ``unknown`` when the gateway itself cannot be asked.
-        """
+    async def _probe(self, base: str) -> float | None:
+        """Seconds the replica took to answer vLLM's ``/health``, or ``None`` if it did not."""
+        url = base.removesuffix("/v1") + "/health"
         started = time.perf_counter()
         try:
-            data = _as_dict(
-                await self.request(
-                    "GET", "/health", params={"model": self.model}, timeout=HEALTH_TIMEOUT
-                )
+            response = await self._http.get(
+                url, timeout=REPLICA_TIMEOUT, headers={"User-Agent": "aiaas-portal"}
             )
+        except httpx.HTTPError:
+            return None
+        return time.perf_counter() - started if response.status_code == 200 else None
+
+    async def health(self) -> ModelHealth:
+        """Check every GPU replica directly, in parallel.
+
+        Each replica is asked separately, with a short timeout, so one hung
+        replica cannot make a working one look offline. ``online`` when at
+        least one answers (the gateway routes around the others), ``offline``
+        when none does or none is configured, ``unknown`` when the gateway
+        cannot be asked for the replica list.
+        """
+        now = dt.datetime.now(dt.UTC)
+        try:
+            bases = await self.replica_bases()
         except GatewayError as exc:
-            # With no healthy deployment the gateway answers /health itself, with a 503:
-            # it is reachable and the model is not.
-            model_down = exc.code == "gateway_timeout" or exc.status == 503
-            state: HealthState = "offline" if model_down else "unknown"
-            return ModelHealth(state, None, dt.datetime.now(dt.UTC), exc.message)
-        return ModelHealth.from_gateway(data, round((time.perf_counter() - started) * 1000))
+            return ModelHealth("unknown", None, now, exc.message)
+        results = await asyncio.gather(*(self._probe(base) for base in bases))
+        answered = [seconds for seconds in results if seconds is not None]
+        total = len(bases)
+        if not answered:
+            detail = "No GPU replica configured" if not total else "No GPU replica answered"
+            return ModelHealth("offline", None, now, detail, 0, total)
+        detail = None if len(answered) == total else f"{total - len(answered)} replica(s) down"
+        latency = round(min(answered) * 1000)
+        return ModelHealth("online", latency, now, detail, len(answered), total)
 
     async def list_models(self, api_key: str | None = None) -> list[str]:
         """Model ids visible to ``api_key`` (or to the master key)."""

@@ -232,7 +232,7 @@ def ask(client, messages, attempts=4):
             <tr><td><code>403</code></td><td><code>key_model_access_denied</code></td><td>The model name is not one your key can use</td><td>Use <code>{{ settings.model }}</code></td></tr>
             <tr><td><code>404</code></td><td><code>invalid_request_error</code></td><td>Unknown route</td><td>Use one of the two routes above</td></tr>
             <tr><td><code>429</code></td><td><code>throttling_error</code></td><td>Rate limit reached</td><td>Wait for <code>retry-after</code> seconds</td></tr>
-            <tr><td><code>404</code>, <code>500</code>, or <code>429</code> with type <code>all_deployments_in_cooldown</code></td><td></td><td>The model is offline: the GPU is not running</td><td>Try again later. The status badge on this site shows whether the model is online</td></tr>
+            <tr><td><code>400</code> "Invalid model name", <code>404</code>, <code>500</code>, or <code>429</code> with type <code>all_deployments_in_cooldown</code></td><td></td><td>The model is offline: the GPU is not running</td><td>Try again later. The status badge on this site shows whether the model is online</td></tr>
           </tbody>
         </table>
       </div>

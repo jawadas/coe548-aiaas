@@ -20,8 +20,8 @@ from app.gateway import ModelHealth
 
 logger = logging.getLogger(__name__)
 
-ONLINE_TTL = 45.0
-OFFLINE_TTL = 15.0
+ONLINE_TTL = 15.0
+OFFLINE_TTL = 10.0
 
 
 class HealthSource(Protocol):
