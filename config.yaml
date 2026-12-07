@@ -1,10 +1,18 @@
-model_list:
-  - model_name: gpt-oss-20b
-    litellm_params:
-      model: hosted_vllm/gpt-oss-20b
-      api_base: os.environ/VLLM_API_BASE
-      api_key: os.environ/VLLM_API_KEY
+# The GPU replicas are not listed here. They are registered at runtime, in the
+# gateway's database, by the autoscaler (autoscaler/gpu.py): it adds a vLLM pod
+# once it answers and removes it when it is turned off or dies. That keeps one
+# owner for the list, so a pod that is gone never lingers in a config file.
+model_list: []
+
+# With two GPU replicas, a failed request is retried on the other one, and a
+# replica that fails is left out for a minute instead of being tried again.
+router_settings:
+  num_retries: 2
+  retry_after: 0
+  allowed_fails: 0
+  cooldown_time: 60
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   database_url: os.environ/DATABASE_URL
+  store_model_in_db: true

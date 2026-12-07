@@ -121,6 +121,31 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # GPU replicas: registers vLLM pods with the gateway, and with a RunPod API
+  # key also creates, replaces and scales them (one to two). Off until
+  # "docker compose exec autoscaler python gpu.py on". See autoscaler/gpu.py.
+  autoscaler:
+    build: ./autoscaler
+    restart: unless-stopped
+    environment:
+      LITELLM_BASE_URL: http://litellm:4000
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      VLLM_API_KEY: ${VLLM_API_KEY}
+      RUNPOD_API_KEY: ${RUNPOD_API_KEY:-}
+      PORTAL_MODEL: ${PORTAL_MODEL:-gpt-oss-20b}
+      MIN_REPLICAS: ${MIN_REPLICAS:-1}
+      MAX_REPLICAS: ${MAX_REPLICAS:-2}
+      REPLICA_GPU_TYPES: ${REPLICA_GPU_TYPES:-NVIDIA GeForce RTX 4090}
+    volumes:
+      - autoscaler_data:/data
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   pg_data:
+  autoscaler_data:
   caddy_data:

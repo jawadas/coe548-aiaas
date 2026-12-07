@@ -655,7 +655,7 @@ class FakeGateway:
             return ModelHealth("unknown", None, now, "Could not connect to the gateway")
         if self.model_offline:
             return ModelHealth("offline", None, now, self._offline_error().message)
-        return ModelHealth("online", self.latency_ms, now, None)
+        return ModelHealth("online", self.latency_ms, now, None, 1, 1)
 
     async def list_models(self, api_key: str | None = None) -> list[str]:
         self._guard("list_models")

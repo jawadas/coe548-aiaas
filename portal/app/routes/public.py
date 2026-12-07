@@ -4,7 +4,8 @@
 ``GET /healthz``     liveness: 200 ``{"status": "ok"}`` while the process runs
 ``GET /readyz``      readiness: 200 if the database answers, 503 otherwise; also
                      reports whether the gateway is reachable, without failing on it
-``GET /api/status``  ``{"state": "online" | "offline" | "unknown", "checked_at", "latency_ms"}``
+``GET /api/status``  ``{"state": "online" | "offline" | "unknown", "checked_at", "latency_ms",
+                     "gpus_live", "gpus_total"}``
                      for the status indicator; cached by ``ModelStatusService``
 """
 
@@ -45,13 +46,15 @@ async def readyz(pool: PoolDep, gateway: GatewayDep) -> JSONResponse:
 
 @router.get("/api/status")
 async def model_status(status: StatusDep) -> JSONResponse:
-    """Only these three fields: the health detail can name the upstream GPU host."""
+    """Only these fields: the health detail can name the upstream GPU host."""
     health = await status.get()
     return JSONResponse(
         {
             "state": health.state,
             "checked_at": health.checked_at.isoformat(timespec="seconds"),
             "latency_ms": health.latency_ms,
+            "gpus_live": health.replicas_online,
+            "gpus_total": health.replicas_total,
         },
         headers={"Cache-Control": "no-store"},
     )

@@ -16,6 +16,15 @@ services:
     ports:
       - "127.0.0.1:8001:8000"
 
+  # A second mock GPU, to try two replicas and failover locally.
+  mock-vllm-2:
+    build: ./dev/mock_vllm
+    restart: unless-stopped
+    environment:
+      MOCK_API_KEY: ${VLLM_API_KEY}
+    ports:
+      - "127.0.0.1:8002:8000"
+
   litellm:
     depends_on:
       mock-vllm:

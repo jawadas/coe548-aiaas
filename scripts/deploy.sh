@@ -39,8 +39,9 @@ echo "Backup: $backup"
 
 # 3. Build and start. Caddy and LiteLLM read bind-mounted files only when they
 #    start, so restart them to pick up a changed Caddyfile or config.yaml.
+#    GPU replicas are kept in the gateway's database and survive the restart.
 docker compose up -d --build
-docker compose restart caddy
+docker compose restart caddy litellm
 
 # 4. Wait for the portal and the gateway (it takes a while to start after a
 #    restart), then let the portal check itself.

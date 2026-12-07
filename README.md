@@ -132,28 +132,35 @@ The full reference, with streaming, rate limits and errors, is at `/docs` on the
 
 Users never see the pod URL or the pod key. The gateway's admin API is not reachable from the internet.
 
-## GPU pod
+## GPU replicas
 
-The pod costs money while it runs. Terminate it when nobody is testing; the weights stay on the network volume, so the next pod loads in a few minutes. While no pod is running, the API returns an error and the portal shows "GPU offline", but the rest of the platform stays up.
+The model runs on one or two GPU pods on RunPod, each serving vLLM. The gateway spreads requests across the live ones and skips one that fails, so if a pod dies the other keeps answering. The site's status badge shows how many are live: "2 GPUs live", "1 GPU live" or "GPU offline".
 
-To start one: RunPod > Pods > Deploy, attach the network volume, and use:
-
-- Image: `vllm/vllm-openai:latest`
-- Volume mount path: `/workspace`
-- HTTP port: `8000`
-- Environment variable: `HF_HOME=/workspace/hf`
-- Start command:
-
-```
---host 0.0.0.0 --port 8000 --model openai/gpt-oss-20b --served-model-name gpt-oss-20b --gpu-memory-utilization 0.90 --max-model-len 32768 --api-key <POD_KEY>
-```
-
-A new pod gets a new address. Update the VM and apply:
+The list of replicas belongs to `autoscaler/gpu.py`, which runs as the `autoscaler` container:
 
 ```bash
-nano ~/aiaas/.env     # set VLLM_API_BASE=https://<pod-id>-8000.proxy.runpod.net/v1
-docker compose up -d
+cd ~/aiaas
+docker compose exec autoscaler python gpu.py status     # replicas, live or down, load
+docker compose exec autoscaler python gpu.py on         # keep MIN_REPLICAS running, scale to MAX_REPLICAS under load
+docker compose exec autoscaler python gpu.py off        # stop serving and terminate the pods it made
 ```
+
+**Automatic** (needs `RUNPOD_API_KEY` in `.env`): while on, it keeps `MIN_REPLICAS` pods running (default 1), replaces a pod that stops answering for 90 seconds, adds a second pod when each replica has 4 or more requests in flight for a minute, and removes it after 10 idle minutes. It never runs more than two pods, and only terminates pods whose name starts with `aiaas-replica-`. A new pod takes about 10 minutes to download the model before it serves. "off" stays off: nothing is started again until "on".
+
+**By hand** (no RunPod key): start a pod in the RunPod console with the settings below, then register it:
+
+```bash
+docker compose exec autoscaler python gpu.py add https://<pod-id>-8000.proxy.runpod.net/v1
+docker compose exec autoscaler python gpu.py remove https://<pod-id>-8000.proxy.runpod.net/v1
+```
+
+Pod settings: image `vllm/vllm-openai:v0.34.0`, HTTP port `8000`, container disk 40 GB, start command:
+
+```
+--host 0.0.0.0 --port 8000 --model openai/gpt-oss-20b --served-model-name gpt-oss-20b --gpu-memory-utilization 0.90 --max-model-len 32768 --api-key <VLLM_API_KEY from .env>
+```
+
+Pods cost money while they run (an RTX 4090 on RunPod's secure cloud was $0.89/hr in December 2026). Turn them off when nobody is testing.
 
 ## Local development
 

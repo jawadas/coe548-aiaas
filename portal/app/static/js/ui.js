@@ -256,28 +256,36 @@
   }
 
 
-  /* ---- Model status pill: online / offline, from /api/status ------------ */
-  var STATUS_TEXT = { online: 'online', offline: 'GPU offline', unknown: 'Model unavailable' };
+  /* ---- Model status pill: how many GPUs are live, from /api/status ---- */
+  function statusText(body) {
+    if (body.state === 'online') {
+      var live = body.gpus_live || 1;
+      return live + (live === 1 ? ' GPU live' : ' GPUs live');
+    }
+    return body.state === 'offline' ? 'GPU offline' : 'Model unavailable';
+  }
 
-  function paintStatus(state) {
+  function paintStatus(body) {
+    var state = body.state || 'unknown';
     root.setAttribute('data-model', state);
     all('[data-status-pill]').forEach(function (pill) {
       var label = pill.querySelector('[data-status-label]');
       var prefix = pill.querySelector('[data-status-prefix]');
       pill.classList.toggle('status-pill--online', state === 'online');
       pill.classList.toggle('status-pill--offline', state !== 'online');
-      if (prefix) prefix.hidden = state !== 'online';
-      if (label) label.textContent = STATUS_TEXT[state] || STATUS_TEXT.unknown;
+      if (prefix) prefix.hidden = true;
+      if (label) label.textContent = statusText(body);
+      pill.title = body.gpus_total ? body.gpus_live + ' of ' + body.gpus_total + ' GPU replicas answering' : '';
     });
-    document.dispatchEvent(new CustomEvent('aiaas:status', { detail: { state: state } }));
+    document.dispatchEvent(new CustomEvent('aiaas:status', { detail: body }));
   }
 
   function refreshStatus() {
     if (!document.querySelector('[data-status-pill]') || document.hidden) return Promise.resolve();
     return fetch('/api/status', { headers: { Accept: 'application/json' } })
       .then(function (response) { return response.ok ? response.json() : { state: 'unknown' }; })
-      .then(function (body) { paintStatus(body.state || 'unknown'); })
-      .catch(function () { paintStatus('unknown'); });
+      .then(paintStatus)
+      .catch(function () { paintStatus({ state: 'unknown' }); });
   }
 
   window.aiaas = { refreshStatus: refreshStatus, announce: announce, grow: grow };
@@ -323,7 +331,7 @@
     all('[data-range]').forEach(paintRange);
     all('[data-chart]').forEach(initChart);
     refreshStatus();
-    window.setInterval(refreshStatus, 30000);
+    window.setInterval(refreshStatus, 15000);
     document.addEventListener('visibilitychange', refreshStatus);
   });
 })();
