@@ -11,6 +11,13 @@ router_settings:
   retry_after: 0
   allowed_fails: 0
   cooldown_time: 60
+  # A stopped RunPod pod answers 404 through RunPod's proxy, and the gateway
+  # does not retry a 404 unless told to.
+  retry_policy:
+    NotFoundErrorRetries: 2
+    InternalServerErrorRetries: 2
+    ServiceUnavailableErrorRetries: 2
+    TimeoutErrorRetries: 2
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
