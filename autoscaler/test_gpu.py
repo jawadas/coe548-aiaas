@@ -105,6 +105,72 @@ def test_creation_waits_out_a_capacity_backoff() -> None:
     assert decide(s, seen(T0 + 100)) == [("create", "")]
 
 
+def standby_pod(pod_id: str, answered: float | None = T0) -> Pod:
+    return Pod(id=pod_id, created=T0 - 600, last_answer=answered, standby=True)
+
+
+def with_standby(*pods: Pod) -> State:
+    s = state(*pods)
+    s.standby = True
+    return s
+
+
+def test_standby_on_creates_a_standby_next_to_the_serving_replica() -> None:
+    assert decide(with_standby(ready_pod("a")), seen(T0, a=True)) == [("create_standby", "")]
+    assert decide(with_standby(), seen(T0)) == [("create", "")]  # the serving one comes first
+
+
+def test_a_standby_is_never_registered_while_idle() -> None:
+    s = with_standby(ready_pod("a"), standby_pod("s", answered=None))
+    assert decide(s, seen(T0, a=True, s=True)) == []
+    assert s.pods["s"].standby and s.pods["s"].ready_since is None
+
+
+def test_sustained_load_promotes_the_standby_instead_of_creating() -> None:
+    s = with_standby(ready_pod("a"), standby_pod("s"))
+    decide(s, seen(T0, load=12, a=True, s=True))
+    assert decide(s, seen(T0 + gpu.SCALE_UP_AFTER, load=12, a=True, s=True)) == [("register", "s")]
+    assert not s.pods["s"].standby and s.pods["s"].ready_since == T0 + gpu.SCALE_UP_AFTER
+    assert decide(s, seen(T0 + gpu.SCALE_UP_AFTER + 15, load=12, a=True, s=True)) == []  # two serving, max
+
+
+def test_a_standby_still_booting_is_waited_for() -> None:
+    s = with_standby(ready_pod("a"), standby_pod("s", answered=None))
+    s.busy_since = T0
+    assert decide(s, seen(T0 + gpu.SCALE_UP_AFTER, load=12, a=True, s=False)) == []
+    assert decide(s, seen(T0 + gpu.SCALE_UP_AFTER + 15, load=12, a=True, s=True)) == [("register", "s")]
+
+
+def test_scaling_down_turns_the_newest_back_into_the_standby() -> None:
+    s = with_standby(ready_pod("a", since=T0), ready_pod("b", since=T0 + 100))
+    decide(s, seen(T0 + 200, a=True, b=True))
+    actions = decide(s, seen(T0 + 200 + gpu.SCALE_DOWN_AFTER, a=True, b=True))
+    assert actions == [("unregister", "b")]
+    assert s.pods["b"].standby and s.pods["b"].ready_since is None
+
+
+def test_a_dead_replica_is_replaced_by_the_standby_at_once() -> None:
+    s = with_standby(ready_pod("a"), standby_pod("s"))
+    actions = decide(s, seen(T0 + gpu.DEAD_AFTER + 1, a=False, s=True))
+    assert actions == [("drop", "a"), ("register", "s")]
+
+
+def test_a_dead_standby_is_dropped() -> None:
+    s = with_standby(ready_pod("a"), standby_pod("s"))
+    assert decide(s, seen(T0 + gpu.DEAD_AFTER + 1, a=True, s=False)) == [("drop", "s"), ("create_standby", "")]
+
+
+def test_standby_off_drops_the_standby() -> None:
+    s = state(ready_pod("a"), standby_pod("s"))
+    assert decide(s, seen(T0, a=True, s=True)) == [("drop", "s")]
+
+
+def test_standby_counts_toward_the_two_gpu_cap() -> None:
+    s = with_standby(ready_pod("a"), ready_pod("b"))
+    s.busy_since = T0
+    assert decide(s, seen(T0 + 60, load=20, a=True, b=True)) == []
+
+
 def test_state_survives_a_save_and_load(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(gpu, "STATE_FILE", str(tmp_path / "state.json"))
     s = state(ready_pod("a"))
