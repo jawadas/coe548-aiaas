@@ -8,6 +8,7 @@ and removes and terminates them again.
     python gpu.py status          the replicas, whether each answers, and their load
     python gpu.py on              keep MIN_REPLICAS running, scale up to MAX_REPLICAS under load
     python gpu.py off             unregister every replica and terminate the pods this tool made
+    python gpu.py standby on|off  keep a second GPU booted but unused, so scaling up takes seconds
     python gpu.py add URL         register a pod that was started by hand (no RunPod key needed)
     python gpu.py remove URL      unregister one replica
     python gpu.py run             the control loop (what the container runs)
@@ -15,6 +16,11 @@ and removes and terminates them again.
 "off" is a state, not a one-time action: while the tool is off the loop does
 nothing, so a GPU that was turned off stays off. Only pods whose name starts
 with POD_PREFIX are ever terminated.
+
+A standby GPU is a booted pod that is not registered with the gateway. When
+the load calls for a second replica it is registered at once instead of a new
+pod being created (which takes 3 to 12 minutes), and when the load goes away
+it is unregistered again but kept running. It costs a GPU-hour like any pod.
 
 Settings come from the environment (see docker-compose.yml). Standard library only.
 """
@@ -205,6 +211,7 @@ class Pod:
     created: float
     ready_since: float | None = None  # when it first answered and was registered
     last_answer: float | None = None
+    standby: bool = False  # booted but not registered: waiting to be promoted
 
 
 @dataclass
@@ -214,6 +221,7 @@ class State:
     busy_since: float | None = None  # load above the scale-up threshold since
     idle_since: float | None = None  # nothing running anywhere since
     backoff_until: float = 0.0
+    standby: bool = False  # keep one standby pod next to the serving ones
 
     @classmethod
     def load(cls) -> State:
@@ -248,14 +256,24 @@ class Observation:
 def decide(state: State, seen: Observation) -> list[tuple[str, str]]:
     """Update the timers in ``state`` and return the actions to take, as (verb, pod id) pairs.
 
-    Verbs: ``register`` (a booting pod now answers), ``drop`` (unregister and
-    terminate a pod), ``create`` (start one more pod; the id is empty).
+    Verbs: ``register`` (a booting pod now answers, or a standby pod is
+    promoted), ``drop`` (unregister and terminate a pod), ``create`` (start one
+    more pod; the id is empty), ``create_standby`` (start a standby pod) and
+    ``unregister`` (a serving pod becomes the standby again).
     """
     now, actions = seen.now, []
     if state.mode != "on":
         return [("drop", pod_id) for pod_id in state.pods]
 
     for pod_id, pod in state.pods.items():
+        if pod.standby:
+            if seen.answering.get(pod_id):
+                pod.last_answer = now
+            elif pod.last_answer is not None and now - pod.last_answer > DEAD_AFTER:
+                actions.append(("drop", pod_id))
+            elif pod.last_answer is None and now - pod.created > BOOT_TIMEOUT:
+                actions.append(("drop", pod_id))
+            continue
         if seen.answering.get(pod_id):
             pod.last_answer = now
             if pod.ready_since is None:
@@ -267,7 +285,11 @@ def decide(state: State, seen: Observation) -> list[tuple[str, str]]:
             actions.append(("drop", pod_id))  # it never came up
 
     dropping = {pod_id for verb, pod_id in actions if verb == "drop"}
-    alive = [pid for pid, pod in state.pods.items() if pid not in dropping]
+    standbys = [pid for pid, pod in state.pods.items() if pod.standby and pid not in dropping]
+    if not state.standby:  # standby was turned off: let it go
+        actions += [("drop", pid) for pid in standbys if ("drop", pid) not in actions]
+        standbys = []
+    alive = [pid for pid, pod in state.pods.items() if not pod.standby and pid not in dropping]
     ready = [pid for pid in alive if state.pods[pid].ready_since is not None]
     booting = len(alive) - len(ready)
 
@@ -283,12 +305,27 @@ def decide(state: State, seen: Observation) -> list[tuple[str, str]]:
         wanted = len(ready)  # stay scaled up until it has been idle long enough
     wanted = max(MIN_REPLICAS, min(MAX_REPLICAS, wanted))
 
-    if len(alive) < wanted and now >= state.backoff_until and booting == 0:
-        actions.append(("create", ""))
+    warm = [pid for pid in standbys if seen.answering.get(pid)]
+    if len(alive) < wanted and booting == 0:
+        if warm:  # promote the standby: serving within this pass
+            pod = state.pods[warm[0]]
+            pod.standby, pod.ready_since, pod.last_answer = False, now, now
+            actions.append(("register", pod.id))
+        elif standbys:
+            pass  # the standby is still booting; it is promoted as soon as it answers
+        elif now >= state.backoff_until:
+            actions.append(("create", ""))
     elif len(ready) > wanted and booting == 0:
         newest = max(ready, key=lambda pid: state.pods[pid].ready_since or 0)
-        actions.append(("drop", newest))
+        if state.standby and not standbys:  # keep it running as the standby
+            pod = state.pods[newest]
+            pod.standby, pod.ready_since = True, None
+            actions.append(("unregister", newest))
+        else:
+            actions.append(("drop", newest))
         state.idle_since = None
+    elif state.standby and not standbys and alive and len(alive) < MAX_REPLICAS and now >= state.backoff_until:
+        actions.append(("create_standby", ""))
     return actions
 
 
@@ -310,15 +347,17 @@ def apply(state: State, actions: list[tuple[str, str]]) -> None:
         try:
             if verb == "register":
                 register(pod_url(pod_id))
+            elif verb == "unregister":
+                unregister(pod_url(pod_id))
             elif verb == "drop":
                 unregister(pod_url(pod_id))
                 terminate_pod(pod_id)
                 state.pods.pop(pod_id, None)
-            elif verb == "create":
+            elif verb in ("create", "create_standby"):
                 new_id = create_pod()
-                state.pods[new_id] = Pod(id=new_id, created=time.time())
+                state.pods[new_id] = Pod(id=new_id, created=time.time(), standby=verb == "create_standby")
         except HTTPError as error:
-            if verb == "create":
+            if verb in ("create", "create_standby"):
                 state.backoff_until = time.time() + CREATE_BACKOFF
                 log(f"could not create a pod, retrying in {CREATE_BACKOFF}s: {error}")
             else:
@@ -368,7 +407,7 @@ def run() -> None:
 
 def status() -> None:
     state = State.load()
-    print(f"mode: {state.mode}   replicas: min {MIN_REPLICAS}, max {MAX_REPLICAS}")
+    print(f"mode: {state.mode}   replicas: min {MIN_REPLICAS}, max {MAX_REPLICAS}   standby: {'on' if state.standby else 'off'}")
     print(f"automatic scaling: {'available' if RUNPOD_KEY else 'unavailable (no RUNPOD_API_KEY)'}")
     managed = {pod_url(pid): pid for pid in state.pods}
     bases = set(registered()) | set(managed)
@@ -377,7 +416,8 @@ def status() -> None:
     for base in sorted(bases):
         pod = state.pods.get(managed.get(base, ""))
         origin = "autoscaler" if pod else "added by hand"
-        stage = "booting" if pod and pod.ready_since is None else "registered" if base in registered() else "-"
+        stage = ("standby" if pod and pod.standby else "booting" if pod and pod.ready_since is None
+                 else "registered" if base in registered() else "-")
         up = answers(base)
         running = load(base) if up else None
         print(f"{'LIVE' if up else 'DOWN'}  {base}  {origin}, {stage}, load {running if running is not None else '-'}")
@@ -397,6 +437,12 @@ def main(argv: list[str]) -> None:
         if command == "off":
             for base in registered():
                 unregister(base)
+    elif command == "standby" and len(argv) == 3 and argv[2] in ("on", "off"):
+        state = State.load()
+        state.standby = argv[2] == "on"
+        state.save()
+        print(f"standby {argv[2]}." + (" A standby GPU is created within a minute and boots in 3 to 12 minutes."
+                                       if state.standby else " The standby GPU is terminated within a minute."))
     elif command == "add" and len(argv) == 3:
         register(argv[2].rstrip("/"))
     elif command == "remove" and len(argv) == 3:

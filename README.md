@@ -143,9 +143,12 @@ cd ~/aiaas
 docker compose exec autoscaler python gpu.py status     # replicas, live or down, load
 docker compose exec autoscaler python gpu.py on         # keep MIN_REPLICAS running, scale to MAX_REPLICAS under load
 docker compose exec autoscaler python gpu.py off        # stop serving and terminate the pods it made
+docker compose exec autoscaler python gpu.py standby on # keep a second GPU booted but unused (standby off to stop)
 ```
 
 **Automatic** (needs `RUNPOD_API_KEY` in `.env`): while on, it keeps `MIN_REPLICAS` pods running (default 1), replaces a pod that stops answering for 90 seconds, adds a second pod when each replica has 4 or more requests in flight for a minute, and removes it after 10 idle minutes. It never runs more than two pods, and only terminates pods whose name starts with `aiaas-replica-`. A new pod takes about 10 minutes to download the model before it serves. "off" stays off: nothing is started again until "on".
+
+**Standby** (`gpu.py standby on`): a second pod is kept booted but not registered with the gateway, so the platform still serves from one GPU. When the load calls for a second replica the standby is registered within one 15-second pass instead of waiting minutes for a new pod; after 10 idle minutes it is unregistered again but kept running. If the serving pod dies, the standby takes over at once. It costs a second GPU-hour the whole time, so it is meant for demos.
 
 **By hand** (no RunPod key): start a pod in the RunPod console with the settings below, then register it:
 
