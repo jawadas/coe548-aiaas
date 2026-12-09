@@ -136,6 +136,8 @@ services:
       MIN_REPLICAS: ${MIN_REPLICAS:-1}
       MAX_REPLICAS: ${MAX_REPLICAS:-2}
       REPLICA_GPU_TYPES: ${REPLICA_GPU_TYPES:-NVIDIA GeForce RTX 4090}
+      SCALE_UP_AFTER: ${SCALE_UP_AFTER:-60}
+      SCALE_DOWN_AFTER: ${SCALE_DOWN_AFTER:-600}
     volumes:
       - autoscaler_data:/data
     mem_limit: 128m
